@@ -6,10 +6,31 @@
   <meta name="description" content="Учёт личных финансов, планирование бюджета и накоплений.">
   <title>Мой бюджет — личные финансы</title>
   <link rel="stylesheet" href="style.css">
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.1" defer></script>
+  <script src="config.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
-  <aside class="sidebar">
+  <div id="auth-screen" class="auth-screen">
+    <article class="card auth-card">
+      <div class="brand auth-brand"><span class="brand-icon">₽</span><span>Мой бюджет</span></div>
+      <h1>Личный кабинет</h1>
+      <p class="hint">Войдите, чтобы работать со своим бюджетом с любого устройства.</p>
+      <form id="auth-form">
+        <label>Электронная почта<input type="email" name="email" placeholder="name@example.com" autocomplete="email" required></label>
+        <label>Пароль<input type="password" name="password" minlength="6" placeholder="Не менее 6 символов" autocomplete="current-password" required></label>
+        <button type="submit" class="primary" id="login">Войти</button>
+        <button type="button" class="secondary" id="register">Зарегистрироваться</button>
+        <button type="button" class="text-button" id="forgot-password">Забыли пароль?</button>
+      </form>
+      <form id="password-form" hidden>
+        <label>Новый пароль<input type="password" name="password" minlength="6" autocomplete="new-password" required></label>
+        <button type="submit" class="primary">Сохранить новый пароль</button>
+      </form>
+      <div id="auth-message" role="status" aria-live="polite"></div>
+    </article>
+  </div>
+  <aside class="sidebar" id="sidebar" hidden>
     <a class="brand" href="#overview"><span class="brand-icon">₽</span><span>Мой бюджет</span></a>
     <nav aria-label="Разделы">
       <a href="#overview" class="nav-link active">Обзор</a>
@@ -18,23 +39,24 @@
       <a href="#savings" class="nav-link">Накопления</a>
     </nav>
     <div class="sidebar-footer">
-      <p>Данные хранятся в этом браузере.</p>
-      <button id="reset" class="secondary reset">Начать с нуля</button>
+      <p>Данные хранятся в личном кабинете.</p>
+      <p class="account-email" id="account-email"></p>
+      <button id="logout" class="secondary">Выйти</button>
     </div>
   </aside>
 
-  <main>
+  <main id="dashboard" hidden>
     <header class="topbar" id="overview">
       <div>
         <p class="eyebrow">Личные финансы</p>
         <h1>Обзор бюджета</h1>
       </div>
-      <div class="period-control">
+      <div class="topbar-actions"><button type="button" id="mobile-logout" class="secondary mobile-logout">Выйти</button><div class="period-control">
         <label for="period">Период учёта</label>
         <input type="month" id="period" required>
-      </div>
+      </div></div>
     </header>
-    <div id="demo-notice" class="notice"><span>Демо-режим: для знакомства добавлены примеры операций и целей.</span><button class="text-button" id="clear-demo">Начать с нуля</button></div>
+    <div id="sync-notice" class="notice" hidden><span id="sync-message"></span><button type="button" class="text-button" id="retry-sync">Повторить</button></div>
     <div class="summary" aria-label="Сводка">
       <article class="stat balance">
         <span>Свободные средства <small>за всё время</small></span>
@@ -115,7 +137,7 @@
         </article>
       </div>
     </section>
-    <footer>Мой бюджет · Учёт ведётся вручную, без подключения банков.</footer>
+    <footer>Мой бюджет · Учёт ведётся вручную. Данные сохраняются в Supabase, без подключения банков.</footer>
   </main>
   <dialog id="goal-dialog">
     <form id="contribution-form">
