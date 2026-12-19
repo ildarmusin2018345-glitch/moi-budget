@@ -1,4 +1,3 @@
-const STORAGE_KEY = "my-budget-v1";
 const expenses = ["Продукты", "Транспорт", "Жильё", "Здоровье", "Развлечения", "Прочее"];
 const incomes = ["Зарплата", "Подработка", "Подарки", "Прочее"];
 const $ = id => document.getElementById(id);
@@ -6,7 +5,6 @@ const money = cents => (cents / 100).toLocaleString("ru-RU", {
   style: "currency", currency: "RUB", minimumFractionDigits: 0, maximumFractionDigits: 2
 });
 const toCents = amount => Math.round(Number(amount) * 100);
-const id = () => globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + Math.random().toString(36).slice(2);
 const safe = value => String(value).replace(/[&<>"']/g, char => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
 })[char]);
@@ -16,58 +14,195 @@ function today() {
   return [d.getFullYear(), String(d.getMonth() + 1).padStart(2, "0"), String(d.getDate()).padStart(2, "0")].join("-");
 }
 const currentMonth = today().slice(0, 7);
-function exampleDate(day) {
-  return currentMonth + "-" + String(Math.min(day, Number(today().slice(8)))).padStart(2, "0");
-}
-function emptyState() {
-  return { transactions: [], budgets: {}, goals: [], demo: false };
-}
-function demoState() {
-  const examples = [
-    ["income", "Зарплата", "Зарплата", 85000, 1],
-    ["expense", "Жильё", "Аренда квартиры", 24000, 3],
-    ["expense", "Продукты", "Продукты на неделю", 4200, 6],
-    ["expense", "Транспорт", "Проезд", 1800, 9],
-    ["expense", "Развлечения", "Кафе", 1250, 12],
-    ["expense", "Продукты", "Магазин", 2350, 16]
-  ];
-  return {
-    transactions: examples.map(([type, category, description, amount, day]) => ({
-      id: id(), type, category, description, amount: toCents(amount), date: exampleDate(day)
-    })),
-    budgets: { [currentMonth]: { "Продукты": 1500000, "Транспорт": 400000, "Жильё": 2400000, "Развлечения": 500000 } },
-    goals: [{ id: id(), name: "Отпуск", target: 5000000, saved: 1000000 }],
-    demo: true
-  };
-}
 
-function load() {
-  try {
-    const data = localStorage.getItem(STORAGE_KEY);
-    if (data) {
-      const parsed = JSON.parse(data);
-      if (Array.isArray(parsed.transactions) && parsed.budgets && Array.isArray(parsed.goals)) return parsed;
-    }
-  } catch (e) { console.warn("Не удалось прочитать данные", e); }
-  return demoState();
-}
-let state = load();
+// В браузере сохраняется только сессия Supabase Auth.
+// Сами финансовые данные загружаются из PostgreSQL.
+let state = {transactions: [], budgets: {}, goals: []};
 let month = currentMonth;
+let user = null;
+let db = null;
+let dataReady = false;
+let busy = false;
+let recovery = false;
 let toastTimer;
+let loadVersion = 0;
+
 function notify(message) {
   $("toast").textContent = message;
   $("toast").classList.add("show");
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => $("toast").classList.remove("show"), 3200);
 }
-function save() {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-  } catch (e) {
-    notify("Браузер не разрешил сохранить данные. Они могут исчезнуть после обновления.");
+function authMessage(message, error = false) {
+  $("auth-message").textContent = message;
+  $("auth-message").classList.toggle("error", error);
+}
+function authError(error) {
+  if (error?.message === "Invalid login credentials") return "Неверная почта или пароль.";
+  if (error?.message === "Email not confirmed") return "Сначала подтвердите электронную почту.";
+  if (error?.message?.includes("rate limit")) return "Слишком много запросов. Попробуйте позже.";
+  return error?.message || "Не удалось выполнить запрос. Проверьте подключение.";
+}
+function syncError(message) {
+  $("sync-notice").hidden = !message;
+  $("sync-message").textContent = message || "";
+}
+function setButtons() {
+  // Не даём выполнять операции до загрузки записей или во время записи.
+  document.querySelectorAll("#dashboard form button, #dashboard .delete-btn, #dashboard .goal-actions button, #confirm-contribution")
+    .forEach(button => button.disabled = busy || !dataReady);
+}
+async function fetchRows(table, sortColumn, uid) {
+  const rows = [];
+  const pageSize = 100;
+  for (let start = 0; ; start += pageSize) {
+    let query = db.from(table).select("*").eq("user_id", uid).order(sortColumn);
+    if (table === "budgets") query = query.order("category");
+    const { data, error } = await query.range(start, start + pageSize - 1);
+    if (error) throw error;
+    if (!data) throw new Error("Не удалось загрузить данные.");
+    rows.push(...data);
+    if (data.length < pageSize) return rows;
   }
 }
-
+async function loadData() {
+  if (!user || recovery) return false;
+  const uid = user.id;
+  const version = ++loadVersion;
+  dataReady = false;
+  setButtons();
+  try {
+    const [transactions, budgets, goals] = await Promise.all([
+      fetchRows("transactions", "id", uid),
+      fetchRows("budgets", "month", uid),
+      fetchRows("goals", "id", uid)
+    ]);
+    if (user?.id !== uid || version !== loadVersion) return false;
+    state = {
+      transactions: transactions.map(row => ({...row, amount: Number(row.amount)})),
+      budgets: {},
+      goals: goals.map(row => ({...row, target: Number(row.target), saved: Number(row.saved)}))
+    };
+    for (const row of budgets) {
+      if (!state.budgets[row.month]) state.budgets[row.month] = {};
+      state.budgets[row.month][row.category] = Number(row.amount);
+    }
+    dataReady = true;
+    syncError("");
+    render();
+    return true;
+  } catch (error) {
+    if (user?.id === uid && version === loadVersion) {
+      syncError("Не удалось загрузить записи из базы. " + authError(error));
+    }
+    return false;
+  } finally {
+    if (version === loadVersion) setButtons();
+  }
+}
+async function mutate(action, message, done) {
+  if (!user || !dataReady || busy) return;
+  const uid = user.id;
+  busy = true;
+  setButtons();
+  try {
+    await action(uid);
+    if (user?.id !== uid) return;
+    if (done) done();
+    const loaded = await loadData();
+    if (user?.id === uid) notify(loaded ? message : "Изменение сохранено. Обновите записи кнопкой «Повторить».");
+  } catch (error) {
+    if (user?.id === uid) notify("Не удалось сохранить: " + authError(error));
+  } finally {
+    busy = false;
+    setButtons();
+  }
+}
+async function checked(request) {
+  const result = await request;
+  if (result.error) throw result.error;
+  return result.data;
+}
+function showAuth() {
+  $("sidebar").hidden = true;
+  $("dashboard").hidden = true;
+  $("auth-screen").hidden = false;
+}
+function showDashboard() {
+  $("auth-screen").hidden = true;
+  $("sidebar").hidden = false;
+  $("dashboard").hidden = false;
+  $("account-email").textContent = user.email || "";
+}
+function clearState() {
+  ++loadVersion;
+  state = {transactions: [], budgets: {}, goals: []};
+  dataReady = false;
+  busy = false;
+  if ($("goal-dialog").open) $("goal-dialog").close();
+  render();
+  setButtons();
+}
+async function applySession(event, session) {
+  if (event === "PASSWORD_RECOVERY" && session?.user) {
+    recovery = true;
+    user = session.user;
+    clearState();
+    showAuth();
+    $("auth-form").hidden = true;
+    $("password-form").hidden = false;
+    authMessage("Введите новый пароль.");
+    return;
+  }
+  if (!session?.user) {
+    recovery = false;
+    user = null;
+    clearState();
+    $("auth-form").hidden = false;
+    $("password-form").hidden = true;
+    showAuth();
+    return;
+  }
+  if (recovery) return; 
+  if (user?.id === session.user.id && !$("dashboard").hidden) return;
+  user = session.user;
+  clearState();
+  showDashboard();
+  syncError("Загрузка данных…");
+  await loadData();
+}
+function redirectUrl() {
+  return location.origin + location.pathname;
+}
+function formCredentials() {
+  const data = new FormData($("auth-form"));
+  return {email: String(data.get("email")).trim(), password: String(data.get("password"))};
+}
+function authBusy(value) {
+  $("auth-form").querySelectorAll("button").forEach(button => button.disabled = value);
+  $("password-form").querySelectorAll("button").forEach(button => button.disabled = value);
+}
+async function authenticate(mode) {
+  if (!db || !$("auth-form").reportValidity()) return;
+  authBusy(true);
+  authMessage("Подождите…");
+  try {
+    const credentials = formCredentials();
+    const result = mode === "register"
+      ? await db.auth.signUp({...credentials, options:{emailRedirectTo: redirectUrl()}})
+      : await db.auth.signInWithPassword(credentials);
+    if (result.error) throw result.error;
+    if (result.data.session) authMessage("");
+    else if (mode === "register") authMessage("Проверьте почту и подтвердите регистрацию. Затем войдите в личный кабинет.");
+    $("auth-form").elements.password.value = "";
+  } catch (error) { authMessage(authError(error), true); }
+  finally { authBusy(false); }
+}
+async function logout() {
+  if (!db) return;
+  const {error} = await db.auth.signOut({scope:"local"});
+  if (error) notify("Не удалось выйти: " + authError(error));
+}
 function sum(transactions, type) {
   return transactions.filter(t => t.type === type).reduce((total, t) => total + t.amount, 0);
 }
@@ -100,7 +235,6 @@ function renderSummary(transactions) {
   $("total-income").textContent = money(sum(transactions, "income"));
   $("total-expense").textContent = money(sum(transactions, "expense"));
   $("reserved").textContent = money(reserved());
-  $("demo-notice").hidden = !state.demo;
 }
 function renderTransactions(transactions) {
   $("operation-count").textContent = "Операций: " + transactions.length;
@@ -161,16 +295,39 @@ function changeMonth(value) {
   $("transaction-form").elements.date.value = month === currentMonth ? today() : month + "-01";
   render();
 }
-function reset() {
-  if (!confirm("Удалить все операции, планы и цели в этом браузере?")) return;
-  state = emptyState();
-  save();
-  render();
-  notify("Данные очищены");
-}
+
 $("period").addEventListener("change", e => changeMonth(e.target.value));
-$("reset").addEventListener("click", reset);
-$("clear-demo").addEventListener("click", reset);
+$("logout").addEventListener("click", logout);
+$("mobile-logout").addEventListener("click", logout);
+$("retry-sync").addEventListener("click", () => {if (!busy) loadData();});
+$("auth-form").addEventListener("submit", e => {e.preventDefault(); authenticate("login");});
+$("register").addEventListener("click", () => authenticate("register"));
+$("forgot-password").addEventListener("click", async () => {
+  if (!db) return;
+  const email = $("auth-form").elements.email;
+  if (!email.reportValidity()) return;
+  authBusy(true);
+  try {
+    await checked(db.auth.resetPasswordForEmail(email.value.trim(), {redirectTo: redirectUrl()}));
+    authMessage("Если аккаунт существует, письмо для восстановления отправлено.");
+  } catch (error) {authMessage(authError(error), true);}
+  finally {authBusy(false);}
+});
+$("password-form").addEventListener("submit", async e => {
+  e.preventDefault();
+  authBusy(true);
+  try {
+    await checked(db.auth.updateUser({password: e.target.elements.password.value}));
+    recovery = false;
+    e.target.reset();
+    $("password-form").hidden = true;
+    $("auth-form").hidden = false;
+    showDashboard();
+    await loadData();
+    notify("Пароль изменён");
+  } catch (error) {authMessage(authError(error), true);}
+  finally {authBusy(false);}
+});
 $("transaction-form").querySelectorAll('input[name="type"]').forEach(el => el.addEventListener("change", updateCategories));
 $("transaction-form").addEventListener("submit", e => {
   e.preventDefault();
@@ -178,39 +335,32 @@ $("transaction-form").addEventListener("submit", e => {
   const description = String(data.get("description")).trim();
   const amount = toCents(data.get("amount"));
   const date = data.get("date");
-  if (!description || !Number.isSafeInteger(amount) || amount <= 0 || !date) {
-    notify("Введите название, дату и положительную сумму");
-    return;
-  }
-  state.transactions.push({ id: id(), type: data.get("type"), category: data.get("category"), description, amount, date });
-  save();
-  e.target.elements.amount.value = "";
-  e.target.elements.description.value = "";
-  changeMonth(date.slice(0, 7));
-  e.target.elements.date.value = date;
-  notify("Операция добавлена");
+  if (!description || !Number.isSafeInteger(amount) || amount <= 0 || !date) return notify("Введите название, дату и положительную сумму");
+  mutate(uid => checked(db.from("transactions").insert({
+    user_id: uid, type: data.get("type"), category: data.get("category"), description, amount, date
+  })), "Операция добавлена", () => {
+    e.target.elements.amount.value = "";
+    e.target.elements.description.value = "";
+    changeMonth(date.slice(0, 7));
+    e.target.elements.date.value = date;
+  });
 });
 $("transaction-list").addEventListener("click", e => {
   const button = e.target.closest("[data-delete-transaction]");
   if (!button || !confirm("Удалить эту операцию?")) return;
-  state.transactions = state.transactions.filter(t => t.id !== button.dataset.deleteTransaction);
-  save();
-  render();
-  notify("Операция удалена");
+  mutate(uid => checked(db.from("transactions").delete().eq("user_id", uid).eq("id", button.dataset.deleteTransaction)), "Операция удалена");
 });
 $("budget-form").addEventListener("submit", e => {
   e.preventDefault();
   const data = new FormData(e.target);
   const category = data.get("category");
   const amount = toCents(data.get("amount"));
+  const chosenMonth = month;
   if (!Number.isSafeInteger(amount) || amount < 0) return notify("Введите корректную сумму");
-  if (!state.budgets[month]) state.budgets[month] = {};
-  if (amount === 0) delete state.budgets[month][category];
-  else state.budgets[month][category] = amount;
-  save();
-  render();
-  e.target.elements.amount.value = "";
-  notify("Лимит сохранён");
+  mutate(uid => checked(amount === 0
+    ? db.from("budgets").delete().eq("user_id", uid).eq("month", chosenMonth).eq("category", category)
+    : db.from("budgets").upsert({user_id: uid, month: chosenMonth, category, amount}, {onConflict:"user_id,month,category"})
+  ), "Лимит сохранён", () => {e.target.elements.amount.value = "";});
 });
 $("goal-form").addEventListener("submit", e => {
   e.preventDefault();
@@ -218,11 +368,7 @@ $("goal-form").addEventListener("submit", e => {
   const name = String(data.get("name")).trim();
   const target = toCents(data.get("target"));
   if (!name || !Number.isSafeInteger(target) || target <= 0) return notify("Введите название и целевую сумму");
-  state.goals.push({ id: id(), name, target, saved: 0 });
-  save();
-  e.target.reset();
-  render();
-  notify("Цель создана");
+  mutate(uid => checked(db.from("goals").insert({user_id: uid, name, target, saved:0})), "Цель создана", () => e.target.reset());
 });
 function openContribution(goal, mode) {
   const isDeposit = mode === "deposit";
@@ -240,16 +386,13 @@ function openContribution(goal, mode) {
 }
 $("goal-list").addEventListener("click", e => {
   const button = e.target.closest("button");
-  if (!button) return;
+  if (!button || !dataReady || busy) return;
   const { addGoal, withdrawGoal, deleteGoal } = button.dataset;
   const goal = state.goals.find(g => g.id === (addGoal || withdrawGoal || deleteGoal));
   if (!goal) return;
   if (addGoal || withdrawGoal) openContribution(goal, addGoal ? "deposit" : "withdraw");
   else if (confirm("Удалить цель? Накопленная сумма вернётся в свободные средства.")) {
-    state.goals = state.goals.filter(g => g.id !== goal.id);
-    save();
-    render();
-    notify("Цель удалена");
+    mutate(uid => checked(db.from("goals").delete().eq("user_id", uid).eq("id", goal.id)), "Цель удалена");
   }
 });
 $("cancel-contribution").addEventListener("click", () => $("goal-dialog").close());
@@ -264,11 +407,12 @@ $("contribution-form").addEventListener("submit", e => {
     notify("Недостаточно средств или неверная сумма");
     return;
   }
-  goal.saved += deposit ? amount : -amount;
-  save();
-  render();
-  $("goal-dialog").close();
-  notify(deposit ? "Накопления пополнены" : "Средства возвращены в свободный остаток");
+  // Условие saved защищает от перезаписи этой же цели в другой вкладке.
+  mutate(async uid => {
+    const changed = await checked(db.from("goals").update({saved: goal.saved + (deposit ? amount : -amount)})
+      .eq("user_id", uid).eq("id", goal.id).eq("saved", goal.saved).select("id"));
+    if (!changed?.length) throw new Error("Цель изменилась в другой вкладке. Обновите записи.");
+  }, deposit ? "Накопления пополнены" : "Средства возвращены в свободный остаток", () => $("goal-dialog").close());
 });
 document.querySelectorAll(".nav-link").forEach(link => link.addEventListener("click", () => {
   document.querySelectorAll(".nav-link").forEach(item => item.classList.toggle("active", item === link));
@@ -276,4 +420,25 @@ document.querySelectorAll(".nav-link").forEach(link => link.addEventListener("cl
 $("budget-category").innerHTML = options(expenses);
 updateCategories();
 changeMonth(currentMonth);
-save();
+setButtons();
+
+if (typeof SUPABASE_URL !== "string" || SUPABASE_URL.includes("YOUR_PROJECT_REF") ||
+    typeof SUPABASE_KEY !== "string" || !SUPABASE_KEY.startsWith("sb_publishable_") ||
+    SUPABASE_KEY.includes("YOUR_KEY")) {
+  authMessage("Сначала подключите Supabase: укажите URL и publishable key в config.js.", true);
+  authBusy(true);
+} else if (!window.supabase) {
+  authMessage("Не удалось загрузить Supabase. Проверьте интернет и обновите страницу.", true);
+  authBusy(true);
+} else {
+  try {
+    db = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+    db.auth.onAuthStateChange((event, session) => {
+      // Не выполняем запросы к Supabase внутри блокирующего callback.
+      setTimeout(() => applySession(event, session), 0);
+    });
+  } catch (error) {
+    authMessage("Ошибка подключения: " + authError(error), true);
+    authBusy(true);
+  }
+}
